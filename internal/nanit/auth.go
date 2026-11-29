@@ -490,22 +490,9 @@ func (tm *TokenManager) parseAuthResponseLocked(data []byte) error {
 }
 
 func (tm *TokenManager) save() {
-	tm.mu.RLock()
-	sessionCopy := tm.session
-	tm.mu.RUnlock()
-
-	data, err := json.MarshalIndent(sessionCopy, "", "  ")
-	if err != nil {
-		log.Printf("[auth] warning: failed to marshal session: %v", err)
-		return
-	}
-	if err := os.MkdirAll(dirOf(tm.filePath), 0o700); err != nil {
-		log.Printf("[auth] warning: failed to create session dir: %v", err)
-		return
-	}
-	if err := os.WriteFile(tm.filePath, data, 0o600); err != nil {
-		log.Printf("[auth] warning: failed to write session file: %v", err)
-	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.saveLocked()
 }
 
 func (tm *TokenManager) saveLocked() {

@@ -53,6 +53,7 @@ func checkWSOrigin(r *http.Request) bool {
 const (
 	logRingSize           = 200
 	httpReadHeaderTimeout = 10 * time.Second
+	wsWriteTimeout        = 10 * time.Second
 
 	contentSecurityPolicy = "default-src 'self'; " +
 		"script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; " +
@@ -457,6 +458,8 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request, uid strin
 		return
 	}
 
+	log.Printf("[api] control command: %s/%s = %v", uid, body.Action, body.Value)
+
 	var err error
 	switch body.Action {
 	case "night_light":
@@ -586,6 +589,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request, uid strin
 	}
 
 	if err != nil {
+		log.Printf("[api] control error %s/%s: %v", uid, body.Action, err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -672,6 +676,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) wsWriter(c *wsClient) {
 	defer c.conn.Close()
 	for msg := range c.send {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 		if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
 			return
 		}

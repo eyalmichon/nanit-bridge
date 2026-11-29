@@ -14,21 +14,28 @@ import (
 type fakeCamera struct {
 	cloud *wsCloud
 
-	mu          sync.Mutex
-	light       pb.Control_NightLight
-	lightReqs   []bool // every night-light command received (true = ON)
-	getControls int
-	setupPuts   int // PUT_CONTROL requests that are not commands (e.g. "enable sensor push")
-	timerPuts   int // night-light timer commands received
-	pushID      int32
+	mu             sync.Mutex
+	light          pb.Control_NightLight
+	lightReqs      []bool // every night-light command received (true = ON)
+	lastLightReqID int32
+	getControls    int
+	setupPuts      int // PUT_CONTROL requests that are not commands (e.g. "enable sensor push")
+	timerPuts      int // night-light timer commands received
+	settingsPuts   int
+	getSettings    int
+	streamingPuts  int
+	pushID         int32
 
-	replyToLight     func(conn int) bool  // send a reply to a light command
-	lightStatus      func(conn int) int32 // status code of that reply
-	applyLight       func(conn int) bool  // the light really changes
-	pushOnChange     bool                 // camera announces the change by itself
-	answerGetControl func(conn int) bool
-	answerSetupPut   func(conn int) bool // reply to connection-setup PUT_CONTROL
-	replyToTimer     func(conn int) bool // reply to a night-light timer command
+	replyToLight      func(conn int) bool  // send a reply to a light command
+	lightStatus       func(conn int) int32 // status code of that reply
+	lightReplyControl bool                 // include Control payload in PUT_CONTROL response
+	applyLight        func(conn int) bool  // the light really changes
+	pushOnChange      bool                 // camera announces the change by itself
+	answerGetControl  func(conn int) bool
+	answerSetupPut    func(conn int) bool // reply to connection-setup PUT_CONTROL
+	replyToTimer      func(conn int) bool // reply to a night-light timer command
+	replyToSettings   func(conn int) bool // reply to a PUT_SETTINGS command
+	settingsStatus    func(conn int) int32
 
 	stop chan struct{}
 }
@@ -44,6 +51,8 @@ func newFakeCamera(t *testing.T) *fakeCamera {
 		answerGetControl: func(int) bool { return true },
 		answerSetupPut:   func(int) bool { return true },
 		replyToTimer:     func(int) bool { return true },
+		replyToSettings:  func(int) bool { return true },
+		settingsStatus:   func(int) int32 { return 200 },
 		stop:             make(chan struct{}),
 	}
 	return f
@@ -115,6 +124,7 @@ func (f *fakeCamera) handle(req *pb.Request) {
 		applied := f.applyLight(conn)
 		f.mu.Lock()
 		f.lightReqs = append(f.lightReqs, want == pb.Control_LIGHT_ON)
+		f.lastLightReqID = id
 		if applied {
 			f.light = want
 		}
@@ -123,15 +133,49 @@ func (f *fakeCamera) handle(req *pb.Request) {
 		f.mu.Unlock()
 
 		if f.replyToLight(conn) {
-			_ = f.cloud.send(&pb.Message{Type: pb.Message_RESPONSE.Enum(), Response: &pb.Response{
-				RequestId: &id, RequestType: pb.RequestType_PUT_CONTROL.Enum(), StatusCode: int32Ptr(f.lightStatus(conn)),
-			}})
+			resp := &pb.Response{
+				RequestId:   &id,
+				RequestType: pb.RequestType_PUT_CONTROL.Enum(),
+				StatusCode:  int32Ptr(f.lightStatus(conn)),
+			}
+			if f.lightReplyControl && applied {
+				resp.Control = &pb.Control{NightLight: &want}
+			}
+			_ = f.cloud.send(&pb.Message{Type: pb.Message_RESPONSE.Enum(), Response: resp})
 		}
 		if applied && f.pushOnChange {
 			_ = f.cloud.send(&pb.Message{Type: pb.Message_REQUEST.Enum(), Request: &pb.Request{
 				Id: &pushID, Type: pb.RequestType_PUT_CONTROL.Enum(), Control: &pb.Control{NightLight: &want},
 			}})
 		}
+
+	case pb.RequestType_PUT_SETTINGS:
+		f.mu.Lock()
+		f.settingsPuts++
+		f.mu.Unlock()
+		if f.replyToSettings(conn) {
+			_ = f.cloud.send(&pb.Message{Type: pb.Message_RESPONSE.Enum(), Response: &pb.Response{
+				RequestId:   &id,
+				RequestType: pb.RequestType_PUT_SETTINGS.Enum(),
+				StatusCode:  int32Ptr(f.settingsStatus(conn)),
+			}})
+		}
+
+	case pb.RequestType_GET_SETTINGS:
+		f.mu.Lock()
+		f.getSettings++
+		f.mu.Unlock()
+		_ = f.cloud.send(&pb.Message{Type: pb.Message_RESPONSE.Enum(), Response: &pb.Response{
+			RequestId:   &id,
+			RequestType: pb.RequestType_GET_SETTINGS.Enum(),
+			StatusCode:  int32Ptr(200),
+			Settings:    &pb.Settings{},
+		}})
+
+	case pb.RequestType_PUT_STREAMING:
+		f.mu.Lock()
+		f.streamingPuts++
+		f.mu.Unlock()
 	}
 }
 
@@ -139,6 +183,12 @@ func (f *fakeCamera) lightCommands() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.lightReqs)
+}
+
+func (f *fakeCamera) latestLightReqID() int32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastLightReqID
 }
 
 func (f *fakeCamera) lightIsOn() bool {
@@ -165,6 +215,24 @@ func (f *fakeCamera) timerPutCount() int {
 	return f.timerPuts
 }
 
+func (f *fakeCamera) settingsPutCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.settingsPuts
+}
+
+func (f *fakeCamera) getSettingsCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getSettings
+}
+
+func (f *fakeCamera) streamingPutCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.streamingPuts
+}
+
 type confirmTiming struct {
 	ack, check, probeAfter, probeEvery, gap, maxAge time.Duration
 }
@@ -176,6 +244,11 @@ var fastConfirm = confirmTiming{
 
 // startWithFakeCamera connects a real CameraClient to the fake camera.
 func startWithFakeCamera(t *testing.T, f *fakeCamera, ct confirmTiming) *CameraClient {
+	t.Helper()
+	return startWithFakeCameraSetup(t, f, ct, nil)
+}
+
+func startWithFakeCameraSetup(t *testing.T, f *fakeCamera, ct confirmTiming, beforeStart func(*CameraClient)) *CameraClient {
 	t.Helper()
 	withTestAPIBase(t, f.cloud.srv.URL)
 	setClientTimingForTest(t, 200*time.Millisecond, 100*time.Millisecond, 5*time.Second)
@@ -200,6 +273,9 @@ func startWithFakeCamera(t *testing.T, f *fakeCamera, ct confirmTiming) *CameraC
 		default:
 		}
 	})
+	if beforeStart != nil {
+		beforeStart(client)
+	}
 
 	go f.run()
 	client.Start()
@@ -457,4 +533,185 @@ func TestConfirm_ConnectionDropWhileWaiting(t *testing.T) {
 
 	eventually(t, 3*time.Second, func() bool { return f.conns() == 2 && f.lightIsOn() && pendingCount(c) == 0 }, "re-sent and confirmed on the new connection")
 	stays(t, 800*time.Millisecond, func() bool { return f.conns() == 2 && f.lightCommands() == 2 }, "one re-send only")
+}
+
+// A PUT_CONTROL 200 response that already carries the updated Control payload
+// must dispatch onControl immediately and confirm without waiting for a probe.
+func TestConfirm_PutControlResponseDispatchesOnControl(t *testing.T) {
+	f := newFakeCamera(t)
+	f.pushOnChange = false
+	f.lightReplyControl = true
+
+	var mu sync.Mutex
+	gotLightOn := false
+	c := startWithFakeCameraSetup(t, f, fastConfirm, func(client *CameraClient) {
+		client.OnControl(func(ctrl *pb.Control) {
+			if ctrl != nil && ctrl.NightLight != nil && ctrl.GetNightLight() == pb.Control_LIGHT_ON {
+				mu.Lock()
+				gotLightOn = true
+				mu.Unlock()
+			}
+		})
+	})
+
+	probesBefore := f.getControlCount()
+	if err := c.SetNightLight(true); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Second, func() bool {
+		mu.Lock()
+		ok := gotLightOn
+		mu.Unlock()
+		return ok && pendingCount(c) == 0
+	}, "onControl dispatched from PUT_CONTROL response")
+	stays(t, 400*time.Millisecond, func() bool {
+		return f.conns() == 1 && f.getControlCount() == probesBefore
+	}, "confirmed without probe or reconnect")
+}
+
+// Cloud-relayed responses from another client can reuse the same small RequestId
+// with a different RequestType. They must not mark our pending command replied/rejected.
+func TestConfirm_IgnoresMismatchedRequestTypeResponse(t *testing.T) {
+	f := newFakeCamera(t)
+	f.replyToLight = func(int) bool { return false }
+	f.applyLight = func(int) bool { return false }
+	ct := fastConfirm
+	ct.ack = 800 * time.Millisecond
+	c := startWithFakeCamera(t, f, ct)
+
+	if err := c.SetNightLight(true); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Second, func() bool { return f.lightCommands() == 1 }, "light command received")
+	reqID := f.latestLightReqID()
+
+	// Inject a failing response with the same RequestId but a different RequestType.
+	_ = f.cloud.send(&pb.Message{
+		Type: pb.Message_RESPONSE.Enum(),
+		Response: &pb.Response{
+			RequestId:   &reqID,
+			RequestType: pb.RequestType_GET_STING_STATUS.Enum(),
+			StatusCode:  int32Ptr(500),
+		},
+	})
+
+	// Must not trigger immediate rejection/reconnect; tr.replied must stay false.
+	stays(t, 250*time.Millisecond, func() bool {
+		c.pendingMu.Lock()
+		tr := c.pending[reqID]
+		unreplied := tr != nil && !tr.replied
+		c.pendingMu.Unlock()
+		return f.conns() == 1 && unreplied
+	}, "mismatched response ignored")
+
+	// Now deliver the genuine state change and confirm cleanly without reconnecting.
+	on := pb.Control_LIGHT_ON
+	pushID := int32(9900)
+	_ = f.cloud.send(&pb.Message{
+		Type: pb.Message_REQUEST.Enum(),
+		Request: &pb.Request{
+			Id:      &pushID,
+			Type:    pb.RequestType_PUT_CONTROL.Enum(),
+			Control: &pb.Control{NightLight: &on},
+		},
+	})
+	eventually(t, time.Second, func() bool { return pendingCount(c) == 0 }, "confirmed by genuine push")
+	if f.conns() != 1 {
+		t.Fatalf("conns = %d, want 1", f.conns())
+	}
+}
+
+// Repeated taps for the same light state while still pending must preserve the
+// original sent/first timestamps so recovery is not pushed out indefinitely.
+func TestConfirm_RepeatedSameLightPreservesDeadline(t *testing.T) {
+	f := newFakeCamera(t)
+	f.replyToLight = func(int) bool { return false }
+	f.applyLight = func(int) bool { return false }
+	ct := fastConfirm
+	ct.ack = 2 * time.Second
+	c := startWithFakeCamera(t, f, ct)
+
+	if err := c.SetNightLight(true); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Second, func() bool { return f.lightCommands() == 1 }, "first tap sent")
+	id1 := f.latestLightReqID()
+	c.pendingMu.Lock()
+	tr1 := c.pending[id1]
+	if tr1 == nil {
+		c.pendingMu.Unlock()
+		t.Fatal("first pending entry missing")
+	}
+	sent1, first1 := tr1.sent, tr1.first
+	c.pendingMu.Unlock()
+
+	time.Sleep(40 * time.Millisecond)
+	if err := c.SetNightLight(true); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Second, func() bool { return f.lightCommands() == 2 }, "second tap sent")
+	id2 := f.latestLightReqID()
+	c.pendingMu.Lock()
+	tr2 := c.pending[id2]
+	var sent2, first2 time.Time
+	if tr2 != nil {
+		sent2, first2 = tr2.sent, tr2.first
+	}
+	c.pendingMu.Unlock()
+	if tr2 == nil {
+		t.Fatal("second pending entry missing")
+	}
+	if !sent2.Equal(sent1) || !first2.Equal(first1) {
+		t.Fatalf("repeated same-state tap reset deadline: got sent=%v first=%v, want sent=%v first=%v",
+			sent2, first2, sent1, first1)
+	}
+}
+
+// PUT_SETTINGS commands (like brightness) are tracked and retried once on reconnect.
+func TestConfirm_PutSettingsTrackedAndRetried(t *testing.T) {
+	f := newFakeCamera(t)
+	f.replyToSettings = func(conn int) bool { return conn >= 2 }
+	c := startWithFakeCamera(t, f, fastConfirm)
+
+	if err := c.SetNightLightBrightness(40); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, func() bool { return f.conns() == 2 && f.settingsPutCount() == 2 }, "reconnect and re-send of PUT_SETTINGS")
+	eventually(t, 2*time.Second, func() bool { return pendingCount(c) == 0 }, "PUT_SETTINGS confirmed")
+	stays(t, 800*time.Millisecond, func() bool { return f.conns() == 2 && f.settingsPutCount() == 2 }, "one reconnect and one re-send only")
+}
+
+// A rejected PUT_SETTINGS response refreshes settings from the camera so optimistic
+// local state does not drift from reality.
+func TestConfirm_PutSettingsRejectedRefreshesSettings(t *testing.T) {
+	f := newFakeCamera(t)
+	f.settingsStatus = func(int) int32 { return 400 }
+	ct := fastConfirm
+	ct.gap = time.Hour
+	c := startWithFakeCamera(t, f, ct)
+	c.pendingMu.Lock()
+	c.lastAckReconnect = time.Now()
+	c.pendingMu.Unlock()
+
+	eventually(t, time.Second, func() bool { return f.getSettingsCount() >= 1 }, "initial GET_SETTINGS")
+	before := f.getSettingsCount()
+	if err := c.SetNightLightBrightness(40); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 2*time.Second, func() bool { return f.getSettingsCount() > before }, "GET_SETTINGS refresh after rejected PUT_SETTINGS")
+}
+
+// Disabling sleep mode in WebRTC-only mode (RTMP disabled) must not trigger
+// legacy RTMP PUT_STREAMING.
+func TestConfirm_SleepModeOffSkipsRTMPWhenDisabled(t *testing.T) {
+	f := newFakeCamera(t)
+	c := startWithFakeCameraSetup(t, f, fastConfirm, func(client *CameraClient) {
+		client.SetRTMPStreaming(false)
+	})
+
+	if err := c.SetSleepMode(false); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Second, func() bool { return f.settingsPutCount() >= 1 && pendingCount(c) == 0 }, "sleep mode off confirmed")
+	stays(t, playbackConfirmDelay+300*time.Millisecond, func() bool { return f.streamingPutCount() == 0 }, "no RTMP PUT_STREAMING sent when RTMP is disabled")
 }

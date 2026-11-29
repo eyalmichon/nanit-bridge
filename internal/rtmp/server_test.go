@@ -1,6 +1,7 @@
 package rtmp
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/notedit/rtmp/av"
@@ -126,4 +127,32 @@ func TestBroadcasterRemoveSubscriber(t *testing.T) {
 	if ok {
 		t.Fatalf("expected closed channel")
 	}
+}
+
+func TestBroadcasterConcurrentBroadcastAndConsume(t *testing.T) {
+	b := newBroadcaster()
+	sub := b.addSubscriber("s1")
+
+	var consumerWG sync.WaitGroup
+	consumerWG.Add(1)
+	go func() {
+		defer consumerWG.Done()
+		for range sub.pktC {
+		}
+	}()
+
+	var writerWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		writerWG.Add(1)
+		go func() {
+			defer writerWG.Done()
+			for j := 0; j < 400; j++ {
+				b.broadcast(av.Packet{Type: av.H264, IsKeyFrame: j%30 == 0})
+			}
+		}()
+	}
+
+	writerWG.Wait()
+	b.removeSubscriber("s1")
+	consumerWG.Wait()
 }

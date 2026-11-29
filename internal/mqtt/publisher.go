@@ -16,6 +16,7 @@ import (
 const (
 	mqttKeepalive    = 30 * time.Second
 	mqttConnectRetry = 5 * time.Second
+	mqttOpTimeout    = 5 * time.Second
 )
 
 type Config struct {
@@ -63,11 +64,13 @@ func init() {
 }
 
 type Publisher struct {
-	client     paho.Client
-	prefix     string
-	cmdHandler CommandHandler
-	mu         sync.Mutex
-	lastPub    map[string]string // "{babyUID}/{key}" -> last published value
+	client        paho.Client
+	prefix        string
+	cmdHandler    CommandHandler
+	mu            sync.Mutex
+	lastPub       map[string]string // "{babyUID}/{key}" -> last published value
+	knownBabies   map[string]struct{}
+	connectedOnce bool
 }
 
 // NewPublisher connects to the MQTT broker. If cfg.BrokerURL is empty, MQTT
@@ -80,8 +83,9 @@ func NewPublisher(cfg Config) (*Publisher, error) {
 	}
 
 	p := &Publisher{
-		prefix:  cfg.Prefix,
-		lastPub: make(map[string]string),
+		prefix:      cfg.Prefix,
+		lastPub:     make(map[string]string),
+		knownBabies: make(map[string]struct{}),
 	}
 
 	opts := paho.NewClientOptions().
@@ -91,14 +95,25 @@ func NewPublisher(cfg Config) (*Publisher, error) {
 		SetAutoReconnect(true).
 		SetConnectRetry(true).
 		SetConnectRetryInterval(mqttConnectRetry).
+		SetWill(fmt.Sprintf("%s/bridge/status", cfg.Prefix), "offline", 1, true).
 		SetConnectionLostHandler(func(_ paho.Client, err error) {
 			log.Printf("[mqtt] connection lost: %v", err)
 		}).
 		SetOnConnectHandler(func(c paho.Client) {
 			log.Printf("[mqtt] connected to broker")
-			if p.cmdHandler != nil {
-				topic := fmt.Sprintf("%s/+/+/set", p.prefix)
-				c.Subscribe(topic, 1, p.handleCommand)
+			p.mu.Lock()
+			reconnect := p.connectedOnce
+			p.connectedOnce = true
+			if reconnect {
+				p.lastPub = make(map[string]string)
+			}
+			hasHandler := p.cmdHandler != nil
+			p.mu.Unlock()
+
+			c.Publish(fmt.Sprintf("%s/bridge/status", p.prefix), 1, true, "online")
+
+			if hasHandler {
+				go p.subscribeCommands(c)
 			}
 		})
 
@@ -114,8 +129,24 @@ func NewPublisher(cfg Config) (*Publisher, error) {
 		return nil, fmt.Errorf("mqtt connect: %w", err)
 	}
 
+	p.mu.Lock()
 	p.client = client
+	p.mu.Unlock()
 	return p, nil
+}
+
+func (p *Publisher) subscribeCommands(c paho.Client) {
+	topic := fmt.Sprintf("%s/+/+/set", p.prefix)
+	tok := c.Subscribe(topic, 1, p.handleCommand)
+	if !tok.WaitTimeout(mqttOpTimeout) {
+		log.Printf("[mqtt] warning: subscribe to %s timed out", topic)
+		return
+	}
+	if err := tok.Error(); err != nil {
+		log.Printf("[mqtt] warning: subscribe to %s failed: %v", topic, err)
+		return
+	}
+	log.Printf("[mqtt] subscribed to %s", topic)
 }
 
 // SetCommandHandler registers a callback for incoming MQTT commands and
@@ -124,15 +155,21 @@ func (p *Publisher) SetCommandHandler(handler CommandHandler) {
 	if p == nil {
 		return
 	}
+	p.mu.Lock()
 	p.cmdHandler = handler
-	if p.client != nil && p.client.IsConnected() {
-		topic := fmt.Sprintf("%s/+/+/set", p.prefix)
-		p.client.Subscribe(topic, 1, p.handleCommand)
+	client := p.client
+	p.mu.Unlock()
+
+	if handler != nil && client != nil && client.IsConnected() {
+		p.subscribeCommands(client)
 	}
 }
 
 func (p *Publisher) handleCommand(_ paho.Client, msg paho.Message) {
-	if p.cmdHandler == nil {
+	p.mu.Lock()
+	handler := p.cmdHandler
+	p.mu.Unlock()
+	if handler == nil {
 		return
 	}
 
@@ -151,14 +188,47 @@ func (p *Publisher) handleCommand(_ paho.Client, msg paho.Message) {
 	payload := strings.TrimSpace(string(msg.Payload()))
 
 	log.Printf("[mqtt] command received: %s/%s = %s", babyUID, key, payload)
-	p.cmdHandler(babyUID, key, payload)
+	handler(babyUID, key, payload)
+}
+
+func (p *Publisher) trackBaby(babyUID string) {
+	if babyUID == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.knownBabies == nil {
+		p.knownBabies = make(map[string]struct{})
+	}
+	p.knownBabies[babyUID] = struct{}{}
+	p.mu.Unlock()
 }
 
 func (p *Publisher) Close() {
-	if p == nil || p.client == nil {
+	if p == nil {
 		return
 	}
-	p.client.Disconnect(1000)
+	p.mu.Lock()
+	client := p.client
+	babies := make([]string, 0, len(p.knownBabies))
+	for uid := range p.knownBabies {
+		babies = append(babies, uid)
+	}
+	p.mu.Unlock()
+
+	if client == nil {
+		return
+	}
+	if client.IsConnected() {
+		tokens := make([]paho.Token, 0, len(babies)+1)
+		for _, uid := range babies {
+			tokens = append(tokens, client.Publish(p.stateTopic(uid, "ws_alive"), 1, true, "false"))
+		}
+		tokens = append(tokens, client.Publish(fmt.Sprintf("%s/bridge/status", p.prefix), 1, true, "offline"))
+		for _, tok := range tokens {
+			tok.WaitTimeout(time.Second)
+		}
+	}
+	client.Disconnect(1000)
 }
 
 // PublishState publishes sensor and control state for a baby. Values are
@@ -167,6 +237,7 @@ func (p *Publisher) PublishState(babyUID, name string, state *baby.State) {
 	if p == nil {
 		return
 	}
+	p.trackBaby(babyUID)
 
 	snap := state.Snapshot()
 
@@ -222,6 +293,7 @@ func (p *Publisher) PublishDiscovery(babyUID, name string) {
 	if p == nil {
 		return
 	}
+	p.trackBaby(babyUID)
 
 	deviceID := fmt.Sprintf("nanit_%s", babyUID)
 	device := p.deviceBlock(babyUID, name)
@@ -431,6 +503,9 @@ func (p *Publisher) availabilityFields(babyUID string) map[string]interface{} {
 func (p *Publisher) pubDedup(babyUID, key, value string) {
 	cacheKey := babyUID + "/" + key
 	p.mu.Lock()
+	if p.lastPub == nil {
+		p.lastPub = make(map[string]string)
+	}
 	if p.lastPub[cacheKey] == value {
 		p.mu.Unlock()
 		return

@@ -320,13 +320,18 @@ func (p *PushReceiver) parseAndDispatch(data []byte) {
 
 	age := time.Since(time.Unix(int64(notif.Time), 0))
 	if age > staleMessageAge {
+		p.mu.Lock()
 		p.staleCount++
+		p.mu.Unlock()
 		return
 	}
 
-	if p.staleCount > 0 {
-		log.Printf("[push] dropped %d stale buffered notifications", p.staleCount)
-		p.staleCount = 0
+	p.mu.Lock()
+	dropped := p.staleCount
+	p.staleCount = 0
+	p.mu.Unlock()
+	if dropped > 0 {
+		log.Printf("[push] dropped %d stale buffered notifications", dropped)
 	}
 
 	log.Printf("[push] %s for %s", notif.Type, notif.BabyUID)
@@ -349,12 +354,41 @@ func (p *PushReceiver) loadCredentials() (*PushCredentials, error) {
 }
 
 func (p *PushReceiver) saveCredentials(creds *PushCredentials) error {
-	if err := os.MkdirAll(filepath.Dir(p.credsFile), 0700); err != nil {
+	dir := filepath.Dir(p.credsFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p.credsFile, data, 0600)
+	tmp, err := os.CreateTemp(dir, ".push-creds-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, p.credsFile); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
