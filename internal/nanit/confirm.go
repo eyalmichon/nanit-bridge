@@ -26,6 +26,7 @@ package nanit
 import (
 	"fmt"
 	"log"
+	"sort"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -59,7 +60,7 @@ type trackedRequest struct {
 }
 
 func tracked(t pb.RequestType) bool {
-	return t == pb.RequestType_PUT_CONTROL || t == pb.RequestType_GET_CONTROL
+	return t == pb.RequestType_PUT_CONTROL || t == pb.RequestType_GET_CONTROL || t == pb.RequestType_PUT_SETTINGS
 }
 
 func (tr *trackedRequest) describe() string {
@@ -116,8 +117,18 @@ func (c *CameraClient) sendAttempt(reqType pb.RequestType, populate func(*pb.Req
 		}
 		if tr.wantLight != nil {
 			// Only the latest desired light state matters: drop older ones.
+			// If the user repeats the same desired state while it is still pending,
+			// preserve the original deadline so double-taps do not delay recovery.
 			for oid, o := range c.pending {
 				if o.wantLight != nil {
+					if *o.wantLight == *tr.wantLight {
+						if o.sent.Before(tr.sent) {
+							tr.sent = o.sent
+						}
+						if o.first.Before(tr.first) {
+							tr.first = o.first
+						}
+					}
 					delete(c.pending, oid)
 				}
 			}
@@ -176,8 +187,10 @@ func (c *CameraClient) observeControl(ctrl *pb.Control) {
 
 // ackResponse notes the camera's reply to a tracked request.
 func (c *CameraClient) ackResponse(resp *pb.Response) {
-	if ctrl := resp.GetControl(); ctrl != nil {
-		c.observeControl(ctrl)
+	if resp.GetStatusCode() == 200 {
+		if ctrl := resp.GetControl(); ctrl != nil {
+			c.observeControl(ctrl)
+		}
 	}
 
 	done := false
@@ -185,13 +198,13 @@ func (c *CameraClient) ackResponse(resp *pb.Response) {
 	var took time.Duration
 
 	c.pendingMu.Lock()
-	if tr, ok := c.pending[resp.GetRequestId()]; ok {
+	if tr, ok := c.pending[resp.GetRequestId()]; ok && resp.GetRequestType() == tr.reqType {
 		tr.replied = true
 		tr.status = resp.GetStatusCode()
 		tr.statusMsg = resp.GetStatusMessage()
 		if tr.status == 200 && tr.wantLight == nil {
 			delete(c.pending, resp.GetRequestId())
-			done = tr.reqType == pb.RequestType_PUT_CONTROL
+			done = tr.reqType == pb.RequestType_PUT_CONTROL || tr.reqType == pb.RequestType_PUT_SETTINGS
 			what, took = tr.describe(), time.Since(tr.sent)
 		}
 	}
@@ -221,6 +234,10 @@ func (c *CameraClient) resendUnconfirmed() {
 	replay := c.replay
 	c.replay = nil
 	c.pendingMu.Unlock()
+
+	sort.Slice(replay, func(i, j int) bool {
+		return replay[i].first.Before(replay[j].first)
+	})
 
 	for _, tr := range replay {
 		if age := time.Since(tr.first); age > maxCommandAge {
@@ -273,7 +290,7 @@ func (c *CameraClient) checkPending() bool {
 			}
 			failed = append(failed, failure{tr, reason})
 			delete(c.pending, id)
-		case tr.wantLight != nil && !tr.probed && age > stateProbeAfter:
+		case tr.wantLight != nil && !tr.probed && (age > stateProbeAfter || (tr.replied && age > stateProbeAfter/2)):
 			tr.probed = true
 			needProbe = true
 		}

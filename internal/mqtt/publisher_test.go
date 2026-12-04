@@ -593,6 +593,50 @@ func TestNilPublisherSafety(t *testing.T) {
 	p.SetCommandHandler(func(_, _, _ string) {})
 }
 
+func TestClosePublishesOffline(t *testing.T) {
+	p, mc := newTestPublisher()
+	state := baby.NewState("abc123", "cam1", "Leo")
+	state.SetWSAlive(true)
+	p.PublishState("abc123", "Leo", state)
+
+	mc.reset()
+	p.Close()
+
+	pubs := mc.lastPayloads()
+	if got := pubs["nanit/abc123/ws_alive"]; got != "false" {
+		t.Errorf("ws_alive after Close() = %q, want %q", got, "false")
+	}
+	if got := pubs["nanit/bridge/status"]; got != "offline" {
+		t.Errorf("bridge/status after Close() = %q, want %q", got, "offline")
+	}
+}
+
+func TestConcurrentCommandHandlerAccess(t *testing.T) {
+	p, _ := newTestPublisher()
+	msg := &fakeMessage{
+		topic:   "nanit/abc123/night_light/set",
+		payload: []byte("ON"),
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				p.SetCommandHandler(func(_, _, _ string) {})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				p.handleCommand(nil, msg)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // fakeMessage implements paho.Message for testing.
 type fakeMessage struct {
 	topic   string

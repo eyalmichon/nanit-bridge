@@ -85,8 +85,8 @@ func (b *broadcaster) broadcast(pkt av.Packet) {
 	isVideo := pkt.Type == av.H264
 	isKeyframe := isVideo && pkt.IsKeyFrame
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	for _, sub := range b.subscribers {
 		if sub.needsKeyframe {
 			if isVideo && !isKeyframe {
@@ -100,11 +100,15 @@ func (b *broadcaster) broadcast(pkt av.Packet) {
 		select {
 		case sub.pktC <- pkt:
 		default:
-			// channel full — drain it and wait for the next keyframe to resync
+			// channel full — drain it non-blockingly and wait for the next keyframe to resync
 			sub.needsKeyframe = true
-			n := len(sub.pktC)
-			for i := 0; i < n; i++ {
-				<-sub.pktC
+		drain:
+			for {
+				select {
+				case <-sub.pktC:
+				default:
+					break drain
+				}
 			}
 		}
 	}

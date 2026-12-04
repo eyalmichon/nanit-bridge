@@ -152,12 +152,41 @@ func GenerateRTMPToken() (string, error) {
 }
 
 func WriteRTMPToken(filePath, token string) error {
-	if dir := filepath.Dir(filePath); dir != "." {
+	dir := filepath.Dir(filePath)
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(filePath, []byte(token+"\n"), 0o600)
+	tmp, err := os.CreateTemp(dir, ".rtmp-token-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write([]byte(token + "\n")); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func envOrDefault(key, def string) string {

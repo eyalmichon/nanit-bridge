@@ -334,13 +334,39 @@ func writeDashboardPasswordHash(authFile, password string) error {
 		return fmt.Errorf("bcrypt error: %w", err)
 	}
 
-	if dir := filepath.Dir(authFile); dir != "." {
+	dir := filepath.Dir(authFile)
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
 
-	if err := os.WriteFile(authFile, hash, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".dashboard-auth-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(hash); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, authFile); err != nil {
+		os.Remove(tmpPath)
 		return err
 	}
 

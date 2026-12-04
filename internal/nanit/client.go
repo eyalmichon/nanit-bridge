@@ -287,7 +287,7 @@ func (c *CameraClient) connect() error {
 
 	c.wg.Add(4)
 	go c.readLoop(conn, errCh)
-	go c.keepaliveLoop(conn, errCh)
+	go c.keepaliveLoop(conn, connDone, errCh)
 	go c.sensorPollLoop(connDone)
 	go c.ackWatchLoop(connDone, errCh)
 
@@ -390,7 +390,7 @@ func (c *CameraClient) sensorPollLoop(connDone <-chan struct{}) {
 	}
 }
 
-func (c *CameraClient) keepaliveLoop(conn *websocket.Conn, errCh chan<- error) {
+func (c *CameraClient) keepaliveLoop(conn *websocket.Conn, connDone <-chan struct{}, errCh chan<- error) {
 	defer c.wg.Done()
 
 	ticker := time.NewTicker(keepaliveInterval)
@@ -421,6 +421,8 @@ func (c *CameraClient) keepaliveLoop(conn *websocket.Conn, errCh chan<- error) {
 				return
 			}
 
+		case <-connDone:
+			return
 		case <-c.done:
 			return
 		}
@@ -525,8 +527,28 @@ func (c *CameraClient) handleResponse(resp *pb.Response) {
 			c.onSettings(resp.GetSettings())
 		}
 
+	case pb.RequestType_PUT_SETTINGS:
+		if resp.GetStatusCode() == 200 {
+			if c.onSettings != nil && resp.GetSettings() != nil {
+				c.onSettings(resp.GetSettings())
+			}
+		} else {
+			log.Printf("[camera:%s] PUT_SETTINGS failed: status=%d %s",
+				c.cameraUID, resp.GetStatusCode(), resp.GetStatusMessage())
+			go func() {
+				if err := c.RequestSettings(); err != nil {
+					log.Printf("[camera:%s] settings refresh after failure: %v", c.cameraUID, err)
+				}
+			}()
+		}
+
 	case pb.RequestType_GET_CONTROL:
 		if c.onControl != nil && resp.GetControl() != nil {
+			c.onControl(resp.GetControl())
+		}
+
+	case pb.RequestType_PUT_CONTROL:
+		if resp.GetStatusCode() == 200 && c.onControl != nil && resp.GetControl() != nil {
 			c.onControl(resp.GetControl())
 		}
 
@@ -845,7 +867,7 @@ func (c *CameraClient) SetPlaybackTrack(on bool, trackName string) error {
 func (c *CameraClient) SetVolume(level int) error {
 	v := int32(level)
 	settings := &pb.Settings{Volume: &v}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
@@ -857,7 +879,7 @@ func (c *CameraClient) SetVolume(level int) error {
 func (c *CameraClient) SetNightLightBrightness(level int) error {
 	v := int32(level)
 	settings := &pb.Settings{NightLightBrightness: &v}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
@@ -868,14 +890,17 @@ func (c *CameraClient) SetNightLightBrightness(level int) error {
 
 func (c *CameraClient) SetSleepMode(on bool) error {
 	settings := &pb.Settings{SleepMode: &on}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
 		c.onSettings(settings)
 	}
-	if err == nil && !on {
+	if err == nil && !on && c.rtmpEnabled.Load() {
 		c.delayedAction(playbackConfirmDelay, func() {
+			if !c.rtmpEnabled.Load() {
+				return
+			}
 			log.Printf("[camera:%s] sleep mode off — restarting stream", c.cameraUID)
 			c.startStreaming()
 		})
@@ -886,7 +911,7 @@ func (c *CameraClient) SetSleepMode(on bool) error {
 func (c *CameraClient) SetNightVision(mode int32) error {
 	nv := pb.Settings_NightVision(mode)
 	settings := &pb.Settings{NightVision: &nv}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
@@ -897,7 +922,7 @@ func (c *CameraClient) SetNightVision(mode int32) error {
 
 func (c *CameraClient) SetStatusLight(on bool) error {
 	settings := &pb.Settings{StatusLightOn: &on}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
@@ -908,7 +933,7 @@ func (c *CameraClient) SetStatusLight(on bool) error {
 
 func (c *CameraClient) SetMicMute(on bool) error {
 	settings := &pb.Settings{MicMuteOn: &on}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
@@ -941,7 +966,7 @@ func (c *CameraClient) setSensitivity(sensorType pb.SensorType, lowThreshold, hi
 			TriggerIntervalSec: &triggerSec,
 		}},
 	}
-	err := c.sendRequest(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
+	err := c.sendCommand(pb.RequestType_PUT_SETTINGS, func(req *pb.Request) {
 		req.Settings = settings
 	})
 	if err == nil && c.onSettings != nil {
